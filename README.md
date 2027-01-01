@@ -22,3 +22,5 @@ cp .env.example .env   # add your GROQ_API_KEY
 npm run build
 npm start
 ```
+
+Live Link - https://snap-hunt-ai.vercel.app/
