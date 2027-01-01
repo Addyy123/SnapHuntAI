@@ -1,0 +1,70 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection rooms (doc ID: 6-char uppercase room code)
+//     code: string (6 chars ^[A-Z0-9]{6}$), name: string (<= 60),
+//     hostId: string (<= 128), hostName: string (<= 60),
+//     mode: 'solo' | 'multiplayer', difficulty: 'easy' | 'medium' | 'hard' | 'mixed',
+//     theme: string (<= 40), roundSeconds: int (20..180), totalRounds: int (3..10),
+//     status: 'lobby' | 'active' | 'finished',
+//     memberIds: list<string> (unique UIDs, <= 20),
+//     challenges: list<map> (<= 10), createdAt: string, updatedAt: string
+// - Collection roomPlayers (doc ID: {roomId}_{uid})
+//     roomId: string (6 chars), uid: string (<= 128), displayName: string (<= 60),
+//     photoURL: string (<= 400), score: int (>= 0), foundCount: int (>= 0),
+//     retriesUsed: int (>= 0), streak: int (>= 0), currentRoundIndex: int (>= 0),
+//     finished: bool, joinedAt: string, updatedAt: string
+// - Collection submissions (auto doc ID)
+//     roomId: string (6 chars), uid: string (<= 128), playerName: string (<= 60),
+//     roundIndex: int, challengeId: string, challengePrompt: string,
+//     attemptNumber: int (1..3), matched: bool, confidence: int (0..100),
+//     pointsAwarded: int (>= 0), detectedObject: string, reason: string,
+//     tip: string, timeTakenSec: number, createdAt: string
+//
+// Access Matrix:
+// All writes across rooms, roomPlayers, and submissions are performed exclusively
+// by the trusted server via Firebase Admin SDK (after verifyIdToken + Groq Vision judging)
+// to prevent score tampering, forged AI verdicts, or unauthorized room manipulation.
+// - rooms: get/list -> authenticated room members only; create/update/delete -> server only (false)
+// - roomPlayers: get/list -> authenticated owning player or member of the parent room; create/update/delete -> server only (false)
+// - submissions: get/list -> authenticated owning player only; create/update/delete -> server only (false)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isRoomMember(roomId) {
+      return isAuthenticated()
+        && roomId is string
+        && exists(/databases/$(database)/documents/rooms/$(roomId))
+        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberIds;
+    }
+
+    match /rooms/{roomId} {
+      allow get, list: if isAuthenticated()
+        && request.auth.uid in resource.data.memberIds;
+      allow create, update, delete: if false;
+    }
+
+    match /roomPlayers/{playerDocId} {
+      allow get, list: if isAuthenticated()
+        && (
+          resource.data.uid == request.auth.uid
+          || isRoomMember(resource.data.roomId)
+        );
+      allow create, update, delete: if false;
+    }
+
+    match /submissions/{submissionId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "entities": {
+    "Challenge": {
+      "title": "Scavenger Challenge",
+      "description": "A single timed object-finding round inside a game room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 40 },
+        "prompt": { "type": "string", "maxLength": 160 },
+        "hint": { "type": "string", "maxLength": 160 },
+        "difficulty": { "type": "string", "pattern": "^(easy|medium|hard)$" },
+        "points": { "type": "integer" },
+        "category": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "prompt", "difficulty", "points"]
+    },
+    "Room": {
+      "title": "Game Room",
+      "description": "A solo or multiplayer SnapHunt AI session identified by a 6-character code.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "name": { "type": "string", "maxLength": 60 },
+        "hostId": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 60 },
+        "mode": { "type": "string", "pattern": "^(solo|multiplayer)$" },
+        "difficulty": { "type": "string", "pattern": "^(easy|medium|hard|mixed)$" },
+        "theme": { "type": "string", "maxLength": 40 },
+        "roundSeconds": { "type": "integer" },
+        "totalRounds": { "type": "integer" },
+        "status": { "type": "string", "pattern": "^(lobby|active|finished)$" },
+        "memberIds": { "type": "array", "description": "Firebase UIDs allowed to view this room" },
+        "challenges": { "type": "array", "description": "Ordered list of Challenge objects" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["code", "name", "hostId", "mode", "difficulty", "roundSeconds", "totalRounds", "status", "memberIds", "challenges", "createdAt"]
+    },
+    "RoomPlayer": {
+      "title": "Room Player",
+      "description": "A player's live score and round progress inside a game room.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 60 },
+        "photoURL": { "type": "string", "maxLength": 400 },
+        "score": { "type": "integer" },
+        "foundCount": { "type": "integer" },
+        "retriesUsed": { "type": "integer" },
+        "streak": { "type": "integer" },
+        "currentRoundIndex": { "type": "integer" },
+        "finished": { "type": "boolean" },
+        "joinedAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["roomId", "uid", "displayName", "score", "foundCount", "retriesUsed", "streak", "currentRoundIndex", "finished", "joinedAt"]
+    },
+    "Submission": {
+      "title": "AI Judge Submission",
+      "description": "A single photo verification attempt evaluated by Groq Vision.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "playerName": { "type": "string", "maxLength": 60 },
+        "roundIndex": { "type": "integer" },
+        "challengeId": { "type": "string", "maxLength": 40 },
+        "challengePrompt": { "type": "string", "maxLength": 160 },
+        "attemptNumber": { "type": "integer" },
+        "matched": { "type": "boolean" },
+        "confidence": { "type": "integer" },
+        "pointsAwarded": { "type": "integer" },
+        "detectedObject": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "tip": { "type": "string", "maxLength": 200 },
+        "timeTakenSec": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["roomId", "uid", "roundIndex", "challengeId", "challengePrompt", "attemptNumber", "matched", "confidence", "pointsAwarded", "detectedObject", "reason", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": "Room",
+      "description": "Server-managed game rooms readable only by members."
+    },
+    "/roomPlayers/{playerDocId}": {
+      "schema": "RoomPlayer",
+      "description": "Server-managed player scores readable by room members."
+    },
+    "/submissions/{submissionId}": {
+      "schema": "Submission",
+      "description": "Server-managed AI judge verification logs readable by the owning player."
+    }
+  }
+}
