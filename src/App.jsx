@@ -1,10 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
+import {
+  addDoc,
+  arrayUnion,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import {
   Camera,
   KeyRound,
-  LogIn,
   LogOut,
   Users,
   Zap,
@@ -18,9 +30,12 @@ import {
   History,
   UserRound,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType, signInAsGuest, signInWithGoogle, signOutUser } from './firebase.js';
+import { auth, db, handleFirestoreError, OperationType, signInAsGuest, signOutUser } from './firebase.js';
+import { computeScore, generateRoomCode, pickChallenges } from '../challenges.js';
 import GameView from './components/GameView.jsx';
 import KeyModal from './components/KeyModal.jsx';
+
+const MAX_ATTEMPTS_PER_ROUND = 3;
 
 const DIFFICULTY_OPTIONS = [
   { id: 'easy', label: 'Easy', desc: 'Quick everyday items', pts: '100 pts' },
@@ -106,16 +121,10 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Authenticated helper for API calls
-  const apiFetch = async (url, options = {}) => {
-    const current = auth.currentUser;
-    if (!current) throw new Error('Please continue as Guest or sign in with Google first.');
-    const idToken = await current.getIdToken();
-    const playerName = (current.displayName || guestNickname || '').trim();
+  // Helper for calling stateless Groq backend proxy
+  const backendFetch = async (url, options = {}) => {
     const headers = {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-      ...(playerName ? { 'x-player-name': playerName } : {}),
       ...(sessionKey ? { 'x-groq-api-key': sessionKey } : {}),
       ...(options.headers || {}),
     };
@@ -163,14 +172,20 @@ export default function App() {
     };
   }, [user, activeRoom?.code]);
 
-  // Fetch recent history on sign-in
+  // Fetch recent history from Firestore on sign-in
   useEffect(() => {
     if (!user) {
       setMyHistory([]);
       return;
     }
-    apiFetch('/api/my-games')
-      .then((d) => setMyHistory(d.games || []))
+    const q = query(collection(db, 'roomPlayers'), where('uid', '==', user.uid), limit(20));
+    getDocs(q)
+      .then((snap) => {
+        const games = snap.docs
+          .map((d) => d.data())
+          .sort((a, b) => String(b.updatedAt || b.joinedAt).localeCompare(String(a.updatedAt || a.joinedAt)));
+        setMyHistory(games);
+      })
       .catch(() => {});
   }, [user, activeRoom?.code]);
 
@@ -186,46 +201,91 @@ export default function App() {
     }
   };
 
-  const ensureSignedIn = async ({ preferGuest = false } = {}) => {
+  const ensureSignedIn = async () => {
     setAuthError('');
     if (auth.currentUser) return auth.currentUser;
-    if (preferGuest) {
-      return handleGuestSignIn(guestNickname);
-    }
-    try {
-      return await signInWithGoogle();
-    } catch (err) {
-      setAuthError(
-        err.code === 'auth/popup-blocked' || err.code === 'auth/unauthorized-domain'
-          ? 'Sign-in popup was blocked or unauthorized. You can use Play as Guest instead!'
-          : 'Google Sign-In was cancelled.'
-      );
-      throw err;
-    }
+    return handleGuestSignIn(guestNickname);
+  };
+
+  const getPlayerName = (u) => {
+    return (guestNickname.trim() || u?.displayName || `Player_${u.uid.slice(0, 4).toUpperCase()}`).slice(0, 60);
   };
 
   const handleStartGame = async () => {
     setLobbyError('');
     setLobbyBusy(true);
     try {
-      await ensureSignedIn({ preferGuest: true });
-      const data = await apiFetch('/api/rooms', {
-        method: 'POST',
-        body: JSON.stringify({
-          mode,
-          difficulty,
-          theme,
-          customTopic: customTopic.trim(),
-          roundSeconds,
-          totalRounds,
-        }),
-      });
-      setActiveRoom(data.room);
-      setActivePlayers([data.player]);
-    } catch (err) {
-      if (err.code !== 'auth/popup-closed-by-user') {
-        setLobbyError(err.message || 'Could not start game.');
+      const currentUser = await ensureSignedIn();
+      const playerName = getPlayerName(currentUser);
+      let challenges = pickChallenges({ difficulty, theme, totalRounds });
+
+      if (customTopic.trim() && canJudge) {
+        try {
+          const gen = await backendFetch('/api/challenges/generate', {
+            method: 'POST',
+            body: JSON.stringify({
+              topic: customTopic.trim().slice(0, 60),
+              difficulty,
+              totalRounds,
+            }),
+          });
+          if (Array.isArray(gen.challenges) && gen.challenges.length >= 3) {
+            challenges = gen.challenges;
+          }
+        } catch {
+          // fallback to curated challenges
+        }
       }
+
+      let code = generateRoomCode();
+      let roomRef = doc(db, 'rooms', code);
+      for (let i = 0; i < 4; i++) {
+        const existsSnap = await getDoc(roomRef);
+        if (!existsSnap.exists()) break;
+        code = generateRoomCode();
+        roomRef = doc(db, 'rooms', code);
+      }
+
+      const now = new Date().toISOString();
+      const roomDoc = {
+        code,
+        name: mode === 'multiplayer' ? `${playerName}'s Hunt` : 'Solo Quick Hunt',
+        hostId: currentUser.uid,
+        hostName: playerName,
+        mode,
+        difficulty,
+        theme: customTopic.trim() ? customTopic.trim().slice(0, 40) : theme,
+        roundSeconds,
+        totalRounds: challenges.length,
+        status: 'active',
+        memberIds: [currentUser.uid],
+        challenges,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const playerDoc = {
+        roomId: code,
+        uid: currentUser.uid,
+        displayName: playerName,
+        photoURL: '',
+        score: 0,
+        foundCount: 0,
+        retriesUsed: 0,
+        streak: 0,
+        currentRoundIndex: 0,
+        finished: false,
+        joinedAt: now,
+        updatedAt: now,
+      };
+
+      await setDoc(roomRef, roomDoc);
+      await setDoc(doc(db, 'roomPlayers', `${code}_${currentUser.uid}`), playerDoc);
+
+      setActiveRoom(roomDoc);
+      setActivePlayers([playerDoc]);
+    } catch (err) {
+      setLobbyError(err.message || 'Could not start game.');
     } finally {
       setLobbyBusy(false);
     }
@@ -241,12 +301,57 @@ export default function App() {
     setLobbyError('');
     setLobbyBusy(true);
     try {
-      await ensureSignedIn({ preferGuest: true });
-      const data = await apiFetch(`/api/rooms/${cleaned}/join`, { method: 'POST' });
-      setActiveRoom(data.room);
-      // Load full leaderboard snapshot
-      const roomState = await apiFetch(`/api/rooms/${cleaned}`);
-      setActivePlayers(roomState.players || [data.player]);
+      const currentUser = await ensureSignedIn();
+      const playerName = getPlayerName(currentUser);
+      const roomRef = doc(db, 'rooms', cleaned);
+      const roomSnap = await getDoc(roomRef);
+      if (!roomSnap.exists()) {
+        throw new Error(`Room "${cleaned}" not found.`);
+      }
+      const roomData = roomSnap.data();
+      const now = new Date().toISOString();
+      const existingMembers = Array.isArray(roomData.memberIds) ? roomData.memberIds : [];
+
+      if (!existingMembers.includes(currentUser.uid)) {
+        if (existingMembers.length >= 20) {
+          throw new Error('This room is full (max 20 players).');
+        }
+        await updateDoc(roomRef, {
+          memberIds: arrayUnion(currentUser.uid),
+          updatedAt: now,
+        });
+      }
+
+      const playerRef = doc(db, 'roomPlayers', `${cleaned}_${currentUser.uid}`);
+      const playerSnap = await getDoc(playerRef);
+      let playerDoc;
+      if (!playerSnap.exists()) {
+        playerDoc = {
+          roomId: cleaned,
+          uid: currentUser.uid,
+          displayName: playerName,
+          photoURL: '',
+          score: 0,
+          foundCount: 0,
+          retriesUsed: 0,
+          streak: 0,
+          currentRoundIndex: 0,
+          finished: false,
+          joinedAt: now,
+          updatedAt: now,
+        };
+        await setDoc(playerRef, playerDoc);
+      } else {
+        playerDoc = playerSnap.data();
+      }
+
+      setActiveRoom({
+        ...roomData,
+        memberIds: existingMembers.includes(currentUser.uid)
+          ? existingMembers
+          : [...existingMembers, currentUser.uid],
+      });
+      setActivePlayers([playerDoc]);
       setJoinCode('');
     } catch (err) {
       setLobbyError(err.message || 'Could not join room.');
@@ -256,16 +361,127 @@ export default function App() {
   };
 
   const handleJudgePhoto = async ({ roundIndex, imageDataUrl, timeTakenSec }) => {
-    return apiFetch(`/api/rooms/${activeRoom.code}/judge`, {
+    const currentUser = await ensureSignedIn();
+    const challenge = activeRoom.challenges[roundIndex];
+    const playerName = getPlayerName(currentUser);
+    const currentPlayer = activePlayers.find((p) => p.uid === currentUser.uid) || {
+      roomId: activeRoom.code,
+      uid: currentUser.uid,
+      displayName: playerName,
+      photoURL: '',
+      score: 0,
+      foundCount: 0,
+      retriesUsed: 0,
+      streak: 0,
+      currentRoundIndex: roundIndex,
+      finished: false,
+      joinedAt: new Date().toISOString(),
+    };
+
+    const prevQuery = query(
+      collection(db, 'submissions'),
+      where('uid', '==', currentUser.uid),
+      where('roomId', '==', activeRoom.code),
+      where('roundIndex', '==', roundIndex)
+    );
+    const prevSnap = await getDocs(prevQuery);
+    const attemptNumber = prevSnap.size + 1;
+    if (attemptNumber > MAX_ATTEMPTS_PER_ROUND) {
+      throw new Error('Max 3 attempts reached for this round. Skip to the next challenge!');
+    }
+
+    const { verdict } = await backendFetch('/api/judge', {
       method: 'POST',
-      body: JSON.stringify({ roundIndex, imageDataUrl, timeTakenSec }),
+      body: JSON.stringify({
+        imageDataUrl,
+        challengePrompt: challenge.prompt,
+        difficulty: challenge.difficulty,
+        hint: challenge.hint,
+      }),
     });
+
+    const pointsAwarded = computeScore({
+      basePoints: challenge.points,
+      matched: verdict.matched,
+      timeTakenSec,
+      roundSeconds: activeRoom.roundSeconds,
+      attemptNumber,
+      streak: currentPlayer.streak || 0,
+    });
+
+    const now = new Date().toISOString();
+    const submissionDoc = {
+      roomId: activeRoom.code,
+      uid: currentUser.uid,
+      playerName,
+      roundIndex,
+      challengeId: challenge.id,
+      challengePrompt: challenge.prompt,
+      attemptNumber,
+      matched: verdict.matched,
+      confidence: verdict.confidence,
+      pointsAwarded,
+      detectedObject: verdict.detectedObject,
+      reason: verdict.reason,
+      tip: verdict.tip,
+      timeTakenSec: Math.round(timeTakenSec * 10) / 10,
+      createdAt: now,
+    };
+
+    const nextRoundIndex =
+      verdict.matched || attemptNumber >= MAX_ATTEMPTS_PER_ROUND
+        ? Math.min(activeRoom.totalRounds, roundIndex + 1)
+        : roundIndex;
+    const finished = nextRoundIndex >= activeRoom.totalRounds;
+
+    const updatedPlayer = {
+      ...currentPlayer,
+      score: (currentPlayer.score || 0) + pointsAwarded,
+      foundCount: (currentPlayer.foundCount || 0) + (verdict.matched ? 1 : 0),
+      retriesUsed: (currentPlayer.retriesUsed || 0) + (!verdict.matched ? 1 : 0),
+      streak: verdict.matched ? (currentPlayer.streak || 0) + 1 : 0,
+      currentRoundIndex: nextRoundIndex,
+      finished,
+      updatedAt: now,
+    };
+
+    await addDoc(collection(db, 'submissions'), submissionDoc);
+    await updateDoc(doc(db, 'roomPlayers', `${activeRoom.code}_${currentUser.uid}`), {
+      score: updatedPlayer.score,
+      foundCount: updatedPlayer.foundCount,
+      retriesUsed: updatedPlayer.retriesUsed,
+      streak: updatedPlayer.streak,
+      currentRoundIndex: updatedPlayer.currentRoundIndex,
+      finished: updatedPlayer.finished,
+      updatedAt: now,
+    });
+
+    return {
+      verdict: {
+        ...verdict,
+        pointsAwarded,
+        attemptNumber,
+        maxAttempts: MAX_ATTEMPTS_PER_ROUND,
+        canRetry: !verdict.matched && attemptNumber < MAX_ATTEMPTS_PER_ROUND,
+        roundComplete: verdict.matched || attemptNumber >= MAX_ATTEMPTS_PER_ROUND,
+      },
+      player: updatedPlayer,
+    };
   };
 
   const handleSkipRound = async (roundIndex) => {
-    await apiFetch(`/api/rooms/${activeRoom.code}/skip`, {
-      method: 'POST',
-      body: JSON.stringify({ roundIndex }),
+    const currentUser = await ensureSignedIn();
+    const currentPlayer = activePlayers.find((p) => p.uid === currentUser.uid);
+    const nextRoundIndex = Math.min(
+      activeRoom.totalRounds,
+      Math.max(currentPlayer?.currentRoundIndex || 0, roundIndex + 1)
+    );
+    const finished = nextRoundIndex >= activeRoom.totalRounds;
+    await updateDoc(doc(db, 'roomPlayers', `${activeRoom.code}_${currentUser.uid}`), {
+      streak: 0,
+      currentRoundIndex: nextRoundIndex,
+      finished,
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -340,15 +556,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
         {authError && (
           <div className="mb-5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900">
-            {authError}{' '}
-            <a
-              href={window.location.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-bold underline"
-            >
-              Open in Browser to Sign In
-            </a>
+            {authError}
           </div>
         )}
 
@@ -394,7 +602,7 @@ export default function App() {
                     <Users className="h-3.5 w-3.5 text-emerald-600" /> Multiplayer rooms
                   </span>
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-700">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" /> Zero local setup
+                    <CheckCircle2 className="h-3.5 w-3.5 text-sky-600" /> Zero email needed
                   </span>
                 </div>
 
@@ -449,7 +657,7 @@ export default function App() {
                 {!user && (
                   <div>
                     <label className="text-xs font-bold uppercase tracking-wide text-zinc-500">
-                      Guest Nickname <span className="font-normal normal-case text-zinc-400">(optional, no email needed)</span>
+                      Nickname <span className="font-normal normal-case text-zinc-400">(optional, no email needed)</span>
                     </label>
                     <input
                       type="text"
@@ -592,9 +800,11 @@ export default function App() {
                       type="button"
                       onClick={async () => {
                         try {
-                          const data = await apiFetch(`/api/rooms/${g.roomId}`);
-                          setActiveRoom(data.room);
-                          setActivePlayers(data.players || [g]);
+                          const rSnap = await getDoc(doc(db, 'rooms', g.roomId));
+                          if (rSnap.exists()) {
+                            setActiveRoom(rSnap.data());
+                            setActivePlayers([g]);
+                          }
                         } catch {
                           // ignore
                         }

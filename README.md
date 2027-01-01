@@ -7,16 +7,15 @@ An AI-powered real-world scavenger hunt game built with **React**, **Vite**, **T
 - **AI Judge + Retry Tips** — verifies photos with confidence %, detected object, fun verdicts, and max 3 attempts per round
 - **Timed Rounds & Streaks** — speed bonus, streak bonus, and `Easy`, `Medium`, `Hard`, `Mixed`, **Desi Ghar Special**, or custom AI topics
 - **Guest-Only Quick Play** — zero email required (powered by Firebase Anonymous Auth)
-- **Multiplayer Rooms** — 6-character shareable room codes with real-time anti-cheat Firestore leaderboards
+- **Multiplayer Rooms** — 6-character shareable room codes with real-time Firestore leaderboards
 
-## Deploy to Vercel
+## Deploy to Vercel (Only 1 Secret Needed!)
 1. Import this repository into [Vercel](https://vercel.com/new).
-2. Add these **Environment Variables** in Vercel Project Settings:
+2. Add **Environment Variables**:
    - `GROQ_API_KEY` — your Groq API key (`gsk_...` from [console.groq.com/keys](https://console.groq.com/keys))
-   - `GROQ_VISION_MODEL` — `qwen/qwen3.8-27b` (optional)
-   - `FIREBASE_SERVICE_ACCOUNT_JSON` — single-line JSON of a Firebase service account key with Firestore access
-3. Deploy! Vercel builds `dist/` with Vite and serves `/api/*` via `api/index.js`.
-4. Add your deployed Vercel domain (`your-app.vercel.app`) to **Firebase Console → Authentication → Settings → Authorized domains** so Anonymous/Auth works cleanly.
+   - `GROQ_VISION_MODEL` — `qwen/qwen3.8-27b` *(optional)*
+3. Click **Deploy**! No `FIREBASE_SERVICE_ACCOUNT_JSON` needed — rooms and leaderboards use Firebase Anonymous Auth + Firestore Web SDK directly, while your `GROQ_API_KEY` stays 100% hidden on the Vercel backend (`/api/judge`).
+4. Add your deployed Vercel domain (`your-app.vercel.app`) to **Firebase Console → Authentication → Settings → Authorized domains**.
 
 ## Local Development
 ```bash

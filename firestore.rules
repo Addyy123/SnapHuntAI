@@ -1,33 +1,42 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - Collection rooms (doc ID: 6-char uppercase room code)
-//     code: string (6 chars ^[A-Z0-9]{6}$), name: string (<= 60),
-//     hostId: string (<= 128), hostName: string (<= 60),
+// - Collection rooms (doc ID: 6-char uppercase room code ^[A-Z0-9]{6}$)
+//     code: string (6 chars), name: string (<= 60),
+//     hostId: string (<= 128, immutable), hostName: string (<= 60, immutable),
 //     mode: 'solo' | 'multiplayer', difficulty: 'easy' | 'medium' | 'hard' | 'mixed',
 //     theme: string (<= 40), roundSeconds: int (20..180), totalRounds: int (3..10),
 //     status: 'lobby' | 'active' | 'finished',
 //     memberIds: list<string> (unique UIDs, <= 20),
-//     challenges: list<map> (<= 10), createdAt: string, updatedAt: string
+//     challenges: list<map> (size == totalRounds, 3..10),
+//     createdAt: string (<= 40), updatedAt: string (<= 40)
 // - Collection roomPlayers (doc ID: {roomId}_{uid})
-//     roomId: string (6 chars), uid: string (<= 128), displayName: string (<= 60),
-//     photoURL: string (<= 400), score: int (>= 0), foundCount: int (>= 0),
-//     retriesUsed: int (>= 0), streak: int (>= 0), currentRoundIndex: int (>= 0),
-//     finished: bool, joinedAt: string, updatedAt: string
+//     roomId: string (6 chars, immutable), uid: string (<= 128, immutable),
+//     displayName: string (<= 60), photoURL: string ('' or https://, <= 400),
+//     score: int (0..10000, monotonic +0..600/update), foundCount: int (0..10, +0..1/update),
+//     retriesUsed: int (0..30, +0..1/update), streak: int (0..10, <= prev+1),
+//     currentRoundIndex: int (0..10, +0..1/update), finished: bool,
+//     joinedAt: string (<= 40, immutable), updatedAt: string (<= 40)
 // - Collection submissions (auto doc ID)
 //     roomId: string (6 chars), uid: string (<= 128), playerName: string (<= 60),
-//     roundIndex: int, challengeId: string, challengePrompt: string,
+//     roundIndex: int (0..totalRounds-1), challengeId: string (<= 60), challengePrompt: string (<= 200),
 //     attemptNumber: int (1..3), matched: bool, confidence: int (0..100),
-//     pointsAwarded: int (>= 0), detectedObject: string, reason: string,
-//     tip: string, timeTakenSec: number, createdAt: string
+//     pointsAwarded: int (0..600), detectedObject: string (<= 160), reason: string (<= 320),
+//     tip: string (<= 220), timeTakenSec: number (0..roundSeconds), createdAt: string (<= 40)
 //
 // Access Matrix:
-// All writes across rooms, roomPlayers, and submissions are performed exclusively
-// by the trusted server via Firebase Admin SDK (after verifyIdToken + Groq Vision judging)
-// to prevent score tampering, forged AI verdicts, or unauthorized room manipulation.
-// - rooms: get/list -> authenticated room members only; create/update/delete -> server only (false)
-// - roomPlayers: get/list -> authenticated owning player or member of the parent room; create/update/delete -> server only (false)
-// - submissions: get/list -> authenticated owning player only; create/update/delete -> server only (false)
+// - rooms: get -> authenticated (join-by-code); list -> room members only;
+//          create -> authenticated host with memberIds == [auth.uid], status in lobby/active;
+//          update -> authenticated player joining an active multiplayer room (append own UID only);
+//          delete -> denied
+// - roomPlayers: get -> authenticated owner (including non-existent own doc check) or room member;
+//                list -> authenticated owner or room member;
+//                create -> authenticated owner at {roomId}_{auth.uid} with initial zero stats;
+//                update -> authenticated owner making monotonic, bounded progress before finished;
+//                delete -> denied
+// - submissions: get/list -> authenticated owner only;
+//                create -> authenticated room member creating own bounded submission;
+//                update/delete -> denied
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -35,32 +44,234 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
     function isRoomMember(roomId) {
       return isAuthenticated()
-        && roomId is string
+        && isValidRoomCode(roomId)
         && exists(/databases/$(database)/documents/rooms/$(roomId))
-        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberIds;
+        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.get('memberIds', []);
+    }
+
+    function isOwnPlayerDocId(playerDocId) {
+      return isAuthenticated()
+        && playerDocId is string
+        && playerDocId.size() > 7
+        && playerDocId[6:7] == '_'
+        && playerDocId[7:playerDocId.size()] == request.auth.uid;
+    }
+
+    function isValidChallengeItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'prompt', 'difficulty', 'points'])
+        && item.keys().hasOnly(['id', 'prompt', 'hint', 'difficulty', 'points', 'category'])
+        && item.id is string && item.id.size() <= 60
+        && item.prompt is string && item.prompt.size() <= 200
+        && item.get('hint', '') is string && item.get('hint', '').size() <= 200
+        && item.difficulty in ['easy', 'medium', 'hard']
+        && item.points is int && item.points >= 50 && item.points <= 500
+        && item.get('category', '') is string && item.get('category', '').size() <= 60;
+    }
+
+    function isValidRoom(data) {
+      return hasRequiredFields([
+          'code', 'name', 'hostId', 'hostName', 'mode', 'difficulty',
+          'theme', 'roundSeconds', 'totalRounds', 'status', 'memberIds',
+          'challenges', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'code', 'name', 'hostId', 'hostName', 'mode', 'difficulty',
+          'theme', 'roundSeconds', 'totalRounds', 'status', 'memberIds',
+          'challenges', 'createdAt', 'updatedAt'
+        ])
+        && isValidRoomCode(data.code)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.hostId is string && data.hostId.size() >= 1 && data.hostId.size() <= 128
+        && data.hostName is string && data.hostName.size() <= 60
+        && data.mode in ['solo', 'multiplayer']
+        && data.difficulty in ['easy', 'medium', 'hard', 'mixed']
+        && data.theme is string && data.theme.size() <= 40
+        && data.roundSeconds is int && data.roundSeconds >= 20 && data.roundSeconds <= 180
+        && data.totalRounds is int && data.totalRounds >= 3 && data.totalRounds <= 10
+        && data.status in ['lobby', 'active', 'finished']
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 20
+        && data.memberIds.size() == data.memberIds.toSet().size()
+        && data.challenges is list && data.challenges.size() == data.totalRounds
+        && isValidChallengeItem(data.challenges[0])
+        && (data.challenges.size() < 2 || isValidChallengeItem(data.challenges[1]))
+        && (data.challenges.size() < 3 || isValidChallengeItem(data.challenges[2]))
+        && (data.challenges.size() < 4 || isValidChallengeItem(data.challenges[3]))
+        && (data.challenges.size() < 5 || isValidChallengeItem(data.challenges[4]))
+        && (data.challenges.size() < 6 || isValidChallengeItem(data.challenges[5]))
+        && (data.challenges.size() < 7 || isValidChallengeItem(data.challenges[6]))
+        && (data.challenges.size() < 8 || isValidChallengeItem(data.challenges[7]))
+        && (data.challenges.size() < 9 || isValidChallengeItem(data.challenges[8]))
+        && (data.challenges.size() < 10 || isValidChallengeItem(data.challenges[9]))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidRoomPlayer(data) {
+      return hasRequiredFields([
+          'roomId', 'uid', 'displayName', 'photoURL', 'score', 'foundCount',
+          'retriesUsed', 'streak', 'currentRoundIndex', 'finished', 'joinedAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'roomId', 'uid', 'displayName', 'photoURL', 'score', 'foundCount',
+          'retriesUsed', 'streak', 'currentRoundIndex', 'finished', 'joinedAt', 'updatedAt'
+        ])
+        && isValidRoomCode(data.roomId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.photoURL is string && data.photoURL.size() <= 400
+        && (data.photoURL == '' || data.photoURL.matches('^https://.*'))
+        && data.score is int && data.score >= 0 && data.score <= 10000
+        && data.foundCount is int && data.foundCount >= 0 && data.foundCount <= 10
+        && data.retriesUsed is int && data.retriesUsed >= 0 && data.retriesUsed <= 30
+        && data.streak is int && data.streak >= 0 && data.streak <= 10
+        && data.currentRoundIndex is int && data.currentRoundIndex >= 0 && data.currentRoundIndex <= 10
+        && data.finished is bool
+        && data.joinedAt is string && data.joinedAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
+    function isValidSubmission(data) {
+      return hasRequiredFields([
+          'roomId', 'uid', 'playerName', 'roundIndex', 'challengeId', 'challengePrompt',
+          'attemptNumber', 'matched', 'confidence', 'pointsAwarded', 'detectedObject',
+          'reason', 'tip', 'timeTakenSec', 'createdAt'
+        ])
+        && hasOnlyAllowedFields([
+          'roomId', 'uid', 'playerName', 'roundIndex', 'challengeId', 'challengePrompt',
+          'attemptNumber', 'matched', 'confidence', 'pointsAwarded', 'detectedObject',
+          'reason', 'tip', 'timeTakenSec', 'createdAt'
+        ])
+        && isValidRoomCode(data.roomId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.playerName is string && data.playerName.size() <= 60
+        && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 10
+        && data.challengeId is string && data.challengeId.size() <= 60
+        && data.challengePrompt is string && data.challengePrompt.size() <= 200
+        && data.attemptNumber is int && data.attemptNumber >= 1 && data.attemptNumber <= 3
+        && data.matched is bool
+        && data.confidence is int && data.confidence >= 0 && data.confidence <= 100
+        && data.pointsAwarded is int && data.pointsAwarded >= 0 && data.pointsAwarded <= 600
+        && data.detectedObject is string && data.detectedObject.size() <= 160
+        && data.reason is string && data.reason.size() <= 320
+        && data.tip is string && data.tip.size() <= 220
+        && data.timeTakenSec is number && data.timeTakenSec >= 0 && data.timeTakenSec <= 180
+        && data.createdAt is string && data.createdAt.size() <= 40;
     }
 
     match /rooms/{roomId} {
-      allow get, list: if isAuthenticated()
+      allow get: if isAuthenticated();
+      allow list: if isAuthenticated()
         && request.auth.uid in resource.data.memberIds;
-      allow create, update, delete: if false;
+      allow create: if isAuthenticated()
+        && isValidRoomCode(roomId)
+        && request.resource.data.code == roomId
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.status in ['lobby', 'active']
+        && request.resource.data.memberIds == [request.auth.uid]
+        && isValidRoom(request.resource.data);
+      allow update: if isAuthenticated()
+        && isValidRoom(request.resource.data)
+        && resource.data.get('mode', '') == 'multiplayer'
+        && resource.data.get('status', '') in ['lobby', 'active']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+        && !(request.auth.uid in resource.data.get('memberIds', []))
+        && request.resource.data.memberIds.size() == resource.data.get('memberIds', []).size() + 1
+        && request.resource.data.memberIds.toSet() == resource.data.get('memberIds', []).toSet().union([request.auth.uid].toSet());
+      allow delete: if false;
     }
 
     match /roomPlayers/{playerDocId} {
-      allow get, list: if isAuthenticated()
+      allow get: if isAuthenticated()
+        && (
+          (resource == null && isOwnPlayerDocId(playerDocId))
+          || (resource != null && (
+            resource.data.get('uid', '') == request.auth.uid
+            || isRoomMember(resource.data.get('roomId', ''))
+          ))
+        );
+      allow list: if isAuthenticated()
         && (
           resource.data.uid == request.auth.uid
           || isRoomMember(resource.data.roomId)
         );
-      allow create, update, delete: if false;
+      allow create: if isAuthenticated()
+        && isValidRoomPlayer(request.resource.data)
+        && playerDocId == request.resource.data.roomId + '_' + request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && isRoomMember(request.resource.data.roomId)
+        && request.resource.data.score == 0
+        && request.resource.data.foundCount == 0
+        && request.resource.data.retriesUsed == 0
+        && request.resource.data.streak == 0
+        && request.resource.data.currentRoundIndex == 0
+        && request.resource.data.finished == false;
+      allow update: if isAuthenticated()
+        && isValidRoomPlayer(request.resource.data)
+        && resource.data.get('uid', '') == request.auth.uid
+        && resource.data.get('finished', false) == false
+        && areImmutableFieldsUnchanged(['roomId', 'uid', 'joinedAt'])
+        && request.resource.data.currentRoundIndex <= get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.get('totalRounds', 10)
+        && request.resource.data.foundCount <= get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.get('totalRounds', 10)
+        && request.resource.data.finished == (request.resource.data.currentRoundIndex >= get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.get('totalRounds', 10))
+        && (
+          (
+            request.resource.data.score > resource.data.get('score', 0)
+            && request.resource.data.score <= resource.data.get('score', 0) + 600
+            && request.resource.data.foundCount == resource.data.get('foundCount', 0) + 1
+            && request.resource.data.streak == resource.data.get('streak', 0) + 1
+            && request.resource.data.retriesUsed == resource.data.get('retriesUsed', 0)
+            && request.resource.data.currentRoundIndex == resource.data.get('currentRoundIndex', 0) + 1
+          )
+          || (
+            request.resource.data.score == resource.data.get('score', 0)
+            && request.resource.data.foundCount == resource.data.get('foundCount', 0)
+            && request.resource.data.streak == 0
+            && (
+              (
+                request.resource.data.retriesUsed == resource.data.get('retriesUsed', 0) + 1
+                && request.resource.data.currentRoundIndex >= resource.data.get('currentRoundIndex', 0)
+                && request.resource.data.currentRoundIndex <= resource.data.get('currentRoundIndex', 0) + 1
+              )
+              || (
+                request.resource.data.retriesUsed == resource.data.get('retriesUsed', 0)
+                && request.resource.data.currentRoundIndex == resource.data.get('currentRoundIndex', 0) + 1
+              )
+            )
+          )
+        );
+      allow delete: if false;
     }
 
     match /submissions/{submissionId} {
       allow get, list: if isAuthenticated()
         && resource.data.uid == request.auth.uid;
-      allow create, update, delete: if false;
+      allow create: if isAuthenticated()
+        && isValidSubmission(request.resource.data)
+        && request.resource.data.uid == request.auth.uid
+        && isRoomMember(request.resource.data.roomId)
+        && (request.resource.data.matched == true || request.resource.data.pointsAwarded == 0)
+        && request.resource.data.roundIndex < get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.get('totalRounds', 10)
+        && request.resource.data.timeTakenSec <= get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.get('roundSeconds', 180);
+      allow update, delete: if false;
     }
 
     match /{document=**} {
